@@ -1308,11 +1308,11 @@ scheduler_worker_loop(void)
 					 * not leak.
 					 */
 					release_task(worker->task);
+					worker->task = NULL;
 
-					ereport(ERROR,
+					ereport(WARNING,
 							(errmsg("squeeze worker could not start")),
 							(errhint("consider increasing \"max_worker_processes\" or decreasing \"squeeze.workers_per_database\"")));
-
 				}
 
 				CommitTransactionCommand();
