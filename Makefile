@@ -14,3 +14,8 @@ REGRESS = squeeze
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 
+.PHONY: schedulercheck
+schedulercheck:
+	./test/scheduler
+
+installcheck: schedulercheck

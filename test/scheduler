@@ -1,0 +1,191 @@
+#!/bin/sh
+
+# Verify that temporary worker-slot exhaustion does not stop the scheduler.
+
+set -eu
+
+PG_CONFIG=${PG_CONFIG:-pg_config}
+PG_BINDIR=$($PG_CONFIG --bindir)
+INITDB="$PG_BINDIR/initdb"
+PG_CTL="$PG_BINDIR/pg_ctl"
+PSQL="$PG_BINDIR/psql"
+
+MAX_WORKER_PROCESSES=4
+MAX_PARALLEL_WORKERS=2
+PARALLEL_ROWS=1000
+PARALLEL_SLEEP_SECONDS=0.01
+PARALLEL_APP=pg_squeeze_scheduler_test
+WAIT_ATTEMPTS=100
+WAIT_SECONDS=0.1
+OUTPUT_PLUGIN_GUC_VERSION=18
+DEBUG_PARALLEL_GUC_VERSION=16
+
+test_dir=$(mktemp -d "${TMPDIR:-/tmp}/pg_squeeze_scheduler.XXXXXX")
+data_dir="$test_dir/data"
+socket_dir="$test_dir/socket"
+server_log="$test_dir/server.log"
+query_pid=
+
+cleanup()
+{
+	if [ -n "$query_pid" ]; then
+		kill "$query_pid" 2>/dev/null || true
+		wait "$query_pid" 2>/dev/null || true
+	fi
+
+	"$PG_CTL" -D "$data_dir" -m immediate stop >/dev/null 2>&1 || true
+	rm -rf "$test_dir"
+}
+
+sql()
+{
+	"$PSQL" -X -v ON_ERROR_STOP=1 -h "$socket_dir" -d postgres "$@"
+}
+
+wait_for_sql()
+{
+	expected=$1
+	query=$2
+	attempt=0
+
+	while [ "$attempt" -lt "$WAIT_ATTEMPTS" ]; do
+		actual=$(sql -Atqc "$query")
+		if [ "$actual" = "$expected" ]; then
+			return 0
+		fi
+
+		attempt=$((attempt + 1))
+		sleep "$WAIT_SECONDS"
+	done
+
+	return 1
+}
+
+wait_for_log()
+{
+	pattern=$1
+	attempt=0
+
+	while [ "$attempt" -lt "$WAIT_ATTEMPTS" ]; do
+		if grep -q "$pattern" "$server_log"; then
+			return 0
+		fi
+
+		attempt=$((attempt + 1))
+		sleep "$WAIT_SECONDS"
+	done
+
+	return 1
+}
+
+trap cleanup EXIT HUP INT TERM
+
+server_major=$($PG_CONFIG --version | sed 's/^[^0-9]*//; s/[^0-9].*$//')
+plugin_option=
+if [ "$server_major" -ge "$OUTPUT_PLUGIN_GUC_VERSION" ]; then
+	plugin_option="-c output_plugin_libraries=pg_squeeze"
+fi
+
+mkdir "$socket_dir"
+"$INITDB" -D "$data_dir" -A trust --no-locale >/dev/null
+"$PG_CTL" -D "$data_dir" -l "$server_log" \
+	-o "-c shared_preload_libraries=pg_squeeze \
+	-c max_worker_processes=$MAX_WORKER_PROCESSES \
+	-c max_parallel_workers=$MAX_PARALLEL_WORKERS \
+	-c max_parallel_workers_per_gather=$MAX_PARALLEL_WORKERS \
+	-c wal_level=logical \
+	$plugin_option \
+	-c listen_addresses='' -c unix_socket_directories='$socket_dir'" \
+	start >/dev/null
+
+sql -v parallel_rows="$PARALLEL_ROWS" \
+	-v parallel_workers="$MAX_PARALLEL_WORKERS" >/dev/null <<'SQL'
+CREATE EXTENSION pg_squeeze;
+CREATE TABLE squeeze_target(i integer PRIMARY KEY);
+CREATE TABLE parallel_source AS
+SELECT i FROM generate_series(1, :parallel_rows) AS i;
+ALTER TABLE parallel_source SET (parallel_workers = :parallel_workers);
+ANALYZE parallel_source;
+
+CREATE FUNCTION test_sleep(a_i integer, a_delay double precision)
+RETURNS integer
+LANGUAGE plpgsql
+PARALLEL SAFE
+AS $$
+BEGIN
+	PERFORM pg_sleep(a_delay);
+	RETURN a_i;
+END;
+$$;
+
+SELECT squeeze.start_worker();
+SQL
+
+scheduler_query="SELECT pid FROM pg_stat_activity WHERE backend_type = 'squeeze worker'"
+wait_for_sql "1" "SELECT count(*) FROM ($scheduler_query) AS s"
+scheduler_pid=$(sql -Atqc "$scheduler_query")
+
+if [ "$server_major" -ge "$DEBUG_PARALLEL_GUC_VERSION" ]; then
+	parallel_debug_guc=debug_parallel_query
+else
+	parallel_debug_guc=force_parallel_mode
+fi
+
+sql -c "SET application_name = '$PARALLEL_APP'" \
+	-c "SET $parallel_debug_guc = on" \
+	-c "SET min_parallel_table_scan_size = 0" \
+	-c "SET parallel_setup_cost = 0" \
+	-c "SET parallel_tuple_cost = 0" \
+	-c "SELECT sum(test_sleep(i, $PARALLEL_SLEEP_SECONDS)) FROM parallel_source" \
+	>"$test_dir/parallel.out" 2>&1 &
+query_pid=$!
+
+if ! wait_for_sql "$MAX_PARALLEL_WORKERS" \
+	"SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'parallel worker'"; then
+	sql -c "SELECT pid, backend_type, query FROM pg_stat_activity"
+	cat "$test_dir/parallel.out"
+	exit 1
+fi
+
+sql >/dev/null <<'SQL'
+INSERT INTO squeeze.tables(tabschema, tabname, schedule)
+VALUES ('public', 'squeeze_target',
+	(NULL, NULL, NULL, NULL, NULL)::squeeze.schedule);
+
+INSERT INTO squeeze.tasks(table_id, state)
+SELECT id, 'ready' FROM squeeze.tables WHERE tabname = 'squeeze_target';
+SQL
+
+kill -HUP "$scheduler_pid"
+if ! wait_for_log "squeeze worker could not start"; then
+	sql -c "SELECT pid, backend_type, query FROM pg_stat_activity"
+	cat "$server_log"
+	exit 1
+fi
+
+cancelled=$(sql -Atqc \
+	"SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+	 WHERE backend_type = 'client backend'
+	 AND application_name = '$PARALLEL_APP'")
+if [ "$cancelled" != "t" ]; then
+	echo "parallel query was not cancelled" >&2
+	exit 1
+fi
+wait "$query_pid" 2>/dev/null || true
+query_pid=
+
+wait_for_sql "0" \
+	"SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'parallel worker'"
+
+kill -HUP "$scheduler_pid"
+wait_for_sql "processed" \
+	"SELECT state FROM squeeze.tasks WHERE table_id =
+	 (SELECT id FROM squeeze.tables WHERE tabname = 'squeeze_target')"
+
+scheduler_pid_after=$(sql -Atqc "$scheduler_query")
+if [ "$scheduler_pid_after" != "$scheduler_pid" ]; then
+	echo "scheduler changed while retrying task" >&2
+	exit 1
+fi
+
+echo "scheduler retried after worker-slot exhaustion"
